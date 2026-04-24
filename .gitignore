@@ -1,0 +1,27 @@
+# PyInstaller build output
+dist/
+build/
+*.spec
+
+# Temporary recording files (raw captures)
+_raw_*.avi
+_aud_*.wav
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Virtual environment
+venv/
+env/
+.venv/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+Thumbs.db
+desktop.ini
+.DS_Store

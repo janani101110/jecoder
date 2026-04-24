@@ -25,6 +25,15 @@ except ImportError as e:
 
 LOGO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo.png")
 
+def _resource_path(relative):
+    """Get absolute path — works for both script and PyInstaller bundle."""
+    if hasattr(sys, "_MEIPASS"):
+        # PyInstaller extracts bundled files to a temp folder (_MEIPASS)
+        return os.path.join(sys._MEIPASS, relative)
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), relative)
+
+LOGO_PATH = _resource_path("logo.png")
+
 def load_logo(size=64):
     if os.path.exists(LOGO_PATH):
         img = Image.open(LOGO_PATH).convert("RGBA")
@@ -315,7 +324,7 @@ class JecorderApp(tk.Tk):
         hdr = tk.Frame(self, bg=BG, pady=18)
         hdr.pack(fill="x", padx=24)
 
-        logo_small = ImageTk.PhotoImage(load_logo(40))
+        logo_small = ImageTk.PhotoImage(load_logo(72))
         self._logo_small = logo_small
         tk.Label(hdr, image=logo_small, bg=BG).pack(side="left")
 
