@@ -57,55 +57,113 @@ FONT_SMALL  = ("Segoe UI", 9)
 FONT_MONO   = ("Consolas", 10)
 
 
+# ─── FFmpeg detection ─────────────────────────────────────────────────────────
+
+# Common Windows install locations to check automatically
+_FFMPEG_CANDIDATES = [
+    r"C:\ffmpeg\bin\ffmpeg.exe",
+    r"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
+    r"C:\Program Files (x86)\ffmpeg\bin\ffmpeg.exe",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "ffmpeg.exe"),
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "ffmpeg", "bin", "ffmpeg.exe"),
+]
+
+def find_ffmpeg():
+    """Return path to ffmpeg.exe or None if not found."""
+    # 1. Check if it's on PATH
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-version"],
+            capture_output=True, timeout=5
+        )
+        if result.returncode == 0:
+            return "ffmpeg"
+    except Exception:
+        pass
+    # 2. Check common install locations
+    for path in _FFMPEG_CANDIDATES:
+        if os.path.isfile(path):
+            return path
+    return None
+
+FFMPEG_PATH = find_ffmpeg()
+
+
 # ─── Audio Recorder ───────────────────────────────────────────────────────────
 
 class AudioRecorder:
     def __init__(self):
         self.frames   = []
         self.running  = False
-        self.pa       = None
-        self.stream   = None
         self.rate     = 44100
         self.chunk    = 1024
         self.channels = 2
+        self._thread  = None
 
     def start(self):
         self.frames  = []
         self.running = True
-        self.pa      = pyaudio.PyAudio()
-        self.stream  = self.pa.open(
-            format=pyaudio.paInt16,
-            channels=self.channels,
-            rate=self.rate,
-            input=True,
-            frames_per_buffer=self.chunk
-        )
-        threading.Thread(target=self._record, daemon=True).start()
+        self._thread = threading.Thread(target=self._record, daemon=True)
+        self._thread.start()
 
     def _record(self):
-        while self.running:
-            try:
-                data = self.stream.read(self.chunk, exception_on_overflow=False)
-                self.frames.append(data)
-            except Exception:
-                break
+        try:
+            import soundcard as sc
+            mic = sc.default_microphone()
+            # Use loopback=True to capture system audio output
+            speaker = sc.default_speaker()
+            with sc.get_microphone(speaker.id, include_loopback=True).recorder(
+                samplerate=self.rate, channels=self.channels
+            ) as recorder:
+                while self.running:
+                    data = recorder.record(numframes=self.chunk)
+                    self.frames.append(data)
+        except Exception as e:
+            print(f"Audio capture error: {e}")
+            # Fallback to plain microphone via pyaudio
+            self._record_mic_fallback()
+
+    def _record_mic_fallback(self):
+        try:
+            pa     = pyaudio.PyAudio()
+            stream = pa.open(
+                format=pyaudio.paInt16,
+                channels=self.channels,
+                rate=self.rate,
+                input=True,
+                frames_per_buffer=self.chunk
+            )
+            print("Audio: falling back to microphone input")
+            while self.running:
+                try:
+                    data = stream.read(self.chunk, exception_on_overflow=False)
+                    # Convert raw bytes to float32 numpy array to match soundcard format
+                    arr = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+                    arr = arr.reshape(-1, self.channels) if self.channels > 1 else arr.reshape(-1, 1)
+                    self.frames.append(arr)
+                except Exception:
+                    break
+            stream.stop_stream()
+            stream.close()
+            pa.terminate()
+        except Exception as e:
+            print(f"Mic fallback error: {e}")
 
     def stop(self, path):
         self.running = False
-        time.sleep(0.2)
-        if self.stream:
-            self.stream.stop_stream()
-            self.stream.close()
-        if self.pa:
-            self.pa.terminate()
-        if self.frames:
-            with wave.open(path, "wb") as wf:
-                wf.setnchannels(self.channels)
-                wf.setsampwidth(self.pa.get_sample_size(pyaudio.paInt16))
-                wf.setframerate(self.rate)
-                wf.writeframes(b"".join(self.frames))
+        if self._thread:
+            self._thread.join(timeout=3)
+        if not self.frames:
+            return False
+        try:
+            import soundfile as sf
+            import numpy as np
+            audio = np.concatenate(self.frames, axis=0)
+            sf.write(path, audio, self.rate)
             return True
-        return False
+        except Exception as e:
+            print(f"Audio save error: {e}")
+            return False
 
 
 # ─── Screen Recorder ──────────────────────────────────────────────────────────
@@ -143,19 +201,33 @@ class ScreenRecorder:
                     time.sleep(delay - elapsed)
             out.release()
 
-    def stop(self, raw_path, final_path, audio_path):
+    def stop(self, raw_path, final_path, audio_path, ffmpeg_path=None):
         self.running = False
         if self._thread:
             self._thread.join(timeout=5)
         has_audio = self.audio.stop(audio_path)
-        self._compress(raw_path, final_path, audio_path if has_audio else None)
+        self._fallback_path = None
+        self._compress(raw_path, final_path, audio_path if has_audio else None, ffmpeg_path)
 
-    def _compress(self, raw_path, final_path, audio_path=None):
+    def _compress(self, raw_path, final_path, audio_path=None, ffmpeg_path=None):
         if not os.path.exists(raw_path):
             return
+
+        exe = ffmpeg_path or FFMPEG_PATH
+        if not exe:
+            # No FFmpeg — keep the raw AVI so the user doesn't lose the recording
+            fallback = final_path.replace(".mp4", "_raw.avi")
+            try:
+                os.rename(raw_path, fallback)
+            except Exception:
+                fallback = raw_path
+            print(f"FFmpeg not found. Raw recording saved as: {fallback}")
+            self._fallback_path = fallback
+            return
+
         if audio_path and os.path.exists(audio_path):
             cmd = [
-                "ffmpeg", "-y",
+                exe, "-y",
                 "-i", raw_path,
                 "-i", audio_path,
                 "-c:v", "libx264",
@@ -168,7 +240,7 @@ class ScreenRecorder:
             ]
         else:
             cmd = [
-                "ffmpeg", "-y",
+                exe, "-y",
                 "-i", raw_path,
                 "-c:v", "libx264",
                 "-crf", str(self.crf),
@@ -177,7 +249,24 @@ class ScreenRecorder:
                 final_path
             ]
         try:
-            subprocess.run(cmd, capture_output=True, timeout=120)
+            result = subprocess.run(cmd, capture_output=True, timeout=300)
+            if result.returncode != 0:
+                # FFmpeg ran but failed — keep raw AVI
+                fallback = final_path.replace(".mp4", "_raw.avi")
+                os.rename(raw_path, fallback)
+                self._fallback_path = fallback
+                print(f"FFmpeg failed. Raw saved as: {fallback}")
+                print(result.stderr.decode(errors="ignore"))
+                return
+        except FileNotFoundError:
+            fallback = final_path.replace(".mp4", "_raw.avi")
+            try:
+                os.rename(raw_path, fallback)
+            except Exception:
+                fallback = raw_path
+            self._fallback_path = fallback
+            print(f"FFmpeg not found. Raw recording saved as: {fallback}")
+            return
         except Exception as e:
             print(f"FFmpeg error: {e}")
         finally:
@@ -210,6 +299,7 @@ class JecorderApp(tk.Tk):
         self.fps_var    = tk.IntVar(value=15)
         self.crf_var    = tk.IntVar(value=23)
         self.mode_var   = tk.StringVar(value="fullscreen")
+        self.ffmpeg_path = FFMPEG_PATH  # may be None if not found
 
         # Window icon
         self._logo_img = ImageTk.PhotoImage(load_logo(64))
@@ -351,6 +441,23 @@ class JecorderApp(tk.Tk):
         tk.Label(btn_row, text=f"Output saved as .mp4 · compressed with FFmpeg",
                  fg=TEXT_MUTED, bg=BG, font=FONT_SMALL).pack(side="right")
 
+        # ── FFmpeg path ──
+        tk.Frame(self, bg=BG3, height=1).pack(fill="x")
+        ffmpeg_row = tk.Frame(self, bg=BG2, padx=24, pady=8)
+        ffmpeg_row.pack(fill="x")
+        tk.Label(ffmpeg_row, text="FFmpeg:", fg=TEXT_MUTED, bg=BG2,
+                 font=FONT_SMALL).pack(side="left")
+        self.ffmpeg_label = tk.Label(
+            ffmpeg_row,
+            text=self.ffmpeg_path if self.ffmpeg_path else "Not found — click Browse",
+            fg=GREEN if self.ffmpeg_path else RED,
+            bg=BG2, font=FONT_SMALL
+        )
+        self.ffmpeg_label.pack(side="left", padx=8)
+        tk.Button(ffmpeg_row, text="Browse…", bg=BG3, fg=TEXT_MUTED,
+                  relief="flat", font=FONT_SMALL, padx=8, pady=3,
+                  cursor="hand2", command=self._browse_ffmpeg).pack(side="left")
+
         # ── Log ──
         log_frame = tk.Frame(self, bg=BG)
         log_frame.pack(fill="x", padx=24, pady=(0, 16))
@@ -361,7 +468,10 @@ class JecorderApp(tk.Tk):
                            wrap="word", insertbackground=TEXT)
         self.log.pack(fill="x", pady=(4, 0))
 
-        self._log(f"Jecorder {VERSION} ready. FFmpeg required for compression.")
+        if self.ffmpeg_path:
+            self._log(f"Jecorder {VERSION} ready. FFmpeg found: {self.ffmpeg_path}")
+        else:
+            self._log(f"Jecorder {VERSION} ready. FFmpeg NOT found — use Browse to locate ffmpeg.exe")
 
     def _section(self, parent, text):
         f = tk.Frame(parent, bg=BG)
@@ -456,6 +566,16 @@ class JecorderApp(tk.Tk):
         canvas.bind("<ButtonRelease-1>", on_release)
         canvas.bind("<Escape>", lambda e: sel.destroy())
 
+    def _browse_ffmpeg(self):
+        path = filedialog.askopenfilename(
+            title="Locate ffmpeg.exe",
+            filetypes=[("FFmpeg executable", "ffmpeg.exe"), ("All files", "*.*")]
+        )
+        if path and os.path.isfile(path):
+            self.ffmpeg_path = path
+            self.ffmpeg_label.config(text=path, fg=GREEN)
+            self._log(f"FFmpeg set to: {path}")
+
     def _browse(self):
         d = filedialog.askdirectory(initialdir=self.save_dir)
         if d:
@@ -511,22 +631,37 @@ class JecorderApp(tk.Tk):
         threading.Thread(target=self._finish, daemon=True).start()
 
     def _finish(self):
-        self.recorder.stop(self._raw, self._out, self._aud)
+        self.recorder.stop(self._raw, self._out, self._aud, self.ffmpeg_path)
+        fallback = getattr(self.recorder, "_fallback_path", None)
+        saved = fallback if fallback else self._out
         size = ""
-        if os.path.exists(self._out):
-            kb = os.path.getsize(self._out) / 1024
+        if os.path.exists(saved):
+            kb = os.path.getsize(saved) / 1024
             size = f"{kb:.0f} KB" if kb < 1024 else f"{kb/1024:.1f} MB"
-        self.after(0, self._on_done, size)
+        self.after(0, self._on_done, size, saved, bool(fallback))
 
-    def _on_done(self, size):
+    def _on_done(self, size, saved_path, is_fallback=False):
         self.rec_btn.config(bg=ACCENT, fg=TEXT, state="normal")
-        self.status_label.config(text="Saved!", fg=GREEN)
         self.timer_label.config(text="00:00:00")
-        msg = f"Saved: {os.path.basename(self._out)}"
-        if size:
-            msg += f"  ({size})"
-        self._log(msg)
-        messagebox.showinfo("Saved", f"Recording saved!\n\n{self._out}\n\nFile size: {size}")
+        if is_fallback:
+            self.status_label.config(text="Saved (AVI — FFmpeg missing)", fg=ACCENT2)
+            self._log(f"FFmpeg not found. Raw AVI saved: {os.path.basename(saved_path)} ({size})")
+            messagebox.showwarning(
+                "FFmpeg not found",
+                f"Recording saved as uncompressed AVI (FFmpeg is missing).\n\n"
+                f"{saved_path}\n\nSize: {size}\n\n"
+                f"To get compressed MP4s:\n"
+                f"1. Download FFmpeg from ffmpeg.org\n"
+                f"2. Use the Browse button next to FFmpeg in the app\n"
+                f"   OR add ffmpeg.exe to your system PATH"
+            )
+        else:
+            self.status_label.config(text="Saved!", fg=GREEN)
+            msg = f"Saved: {os.path.basename(saved_path)}"
+            if size:
+                msg += f"  ({size})"
+            self._log(msg)
+            messagebox.showinfo("Saved", f"Recording saved!\n\n{saved_path}\n\nFile size: {size}")
 
     # ── Timer & blink ────────────────────────────────────────────────────────
 
