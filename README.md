@@ -3,6 +3,16 @@
 
 ---
 
+## ⬇️ Download
+
+1. Go to the [**Releases**](../../releases) page
+2. Download the latest `Jecorder.exe`
+3. Run it — no installation needed
+
+> **Requires:** [FFmpeg](https://ffmpeg.org/download.html) added to your system PATH, or browse to `ffmpeg.exe` inside the app.
+
+---
+
 ## Requirements
 
 - Python 3.9+
